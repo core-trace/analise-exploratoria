@@ -817,3 +817,670 @@ Os resultados dão uma justificativa inicial para manter CPU, memória disponív
 As quatro coletas reais permitiram observar respostas diferentes dos recursos. CPU respondeu claramente à carga de processamento. A carga moderada de memória alterou a ocupação, sem provocar esgotamento. O disco apresentou mais transferência, fila e espera por I/O, sem aumento correspondente nos tempos médios.
 
 Gráficos e estatísticas se complementam: médias resumem, distribuições mostram frequência e dispersão, e a série temporal mostra quando a mudança aconteceu. Outliers precisam de contexto e não viram alertas críticos automaticamente.
+
+
+# Parte 2 - Análise exploratória da Black Friday
+
+Na primeira parte, realizamos testes controlados para compreender o comportamento dos componentes das máquinas.
+
+Agora vamos aplicar as técnicas estatísticas ao cenário simulado da Black Friday, considerando as seis dashboards do CoreTrace e identificando necessidades de manutenção.
+
+# Preparação dos dados
+
+## Importação e estrutura
+
+Vamos importar os dados da camada Trusted e verificar sua estrutura.
+
+```{r bf-importacao}
+metricas = read.csv("dados/black-friday/metricas_black_friday.csv")
+processos = read.csv("dados/black-friday/processos_black_friday.csv")
+
+head(metricas)
+head(processos)
+
+dim(metricas)
+dim(processos)
+
+str(metricas)
+str(processos)
+```
+
+A função `dim()` apresenta a quantidade de linhas e colunas, enquanto `str()` apresenta os tipos de dados.
+
+## Tratamento dos dados
+
+```{r bf-tratamento}
+# Remove registros duplicados
+metricas = unique(metricas)
+processos = unique(processos)
+
+# Verifica valores ausentes
+colSums(is.na(metricas))
+colSums(is.na(processos))
+
+# Simplifica os nomes das colunas
+metricas$cpu = metricas$CPU_PERCENT
+metricas$ram = metricas$RAM_PERCENT
+metricas$disco = metricas$DISCO_VOLUME_0_PERCENT
+metricas$swap = metricas$SWAP_PERCENT
+
+# Substitui coletas inválidas por NA
+metricas$cpu[which(metricas$CPU_PERCENT_STATUS != "ok")] = NA
+metricas$ram[which(metricas$RAM_PERCENT_STATUS != "ok")] = NA
+metricas$disco[which(metricas$DISCO_VOLUME_0_PERCENT_STATUS != "ok")] = NA
+metricas$swap[which(metricas$SWAP_PERCENT_STATUS != "ok")] = NA
+
+# Trata status ausentes
+metricas$cpu[is.na(metricas$CPU_PERCENT_STATUS)] = NA
+metricas$ram[is.na(metricas$RAM_PERCENT_STATUS)] = NA
+metricas$disco[is.na(metricas$DISCO_VOLUME_0_PERCENT_STATUS)] = NA
+metricas$swap[is.na(metricas$SWAP_PERCENT_STATUS)] = NA
+
+# Remove percentuais inválidos
+metricas$cpu[which(metricas$cpu < 0 | metricas$cpu > 100)] = NA
+metricas$ram[which(metricas$ram < 0 | metricas$ram > 100)] = NA
+metricas$disco[which(metricas$disco < 0 | metricas$disco > 100)] = NA
+metricas$swap[which(metricas$swap < 0 | metricas$swap > 100)] = NA
+```
+
+Assim como na primeira parte, substituímos valores inválidos por `NA`, evitando que interfiram nos resultados estatísticos.
+
+## Tratamento dos horários
+
+```{r bf-horarios}
+metricas$horario = as.POSIXct(metricas$TIMESTAMP,
+                             tz = "America/Sao_Paulo")
+
+processos$horario = as.POSIXct(processos$TIMESTAMP,
+                              tz = "America/Sao_Paulo")
+
+referencia = as.POSIXct("2026-11-27 20:30:00",
+                       tz = "America/Sao_Paulo")
+
+metricas = metricas[which(metricas$horario <= referencia), ]
+processos = processos[which(processos$horario <= referencia), ]
+```
+
+O horário de referência representa o momento em que as dashboards serão analisadas.
+
+## Identificação dos servidores
+
+Vamos relacionar os endereços MAC aos servidores e seus respectivos perfis.
+
+```{r bf-inventario}
+inventario = data.frame(
+  ENDERECO_MAC = c(
+    "AA:BB:CC:DD:EE:07", "AA:BB:CC:DD:EE:12",
+    "AA:BB:CC:DD:EE:02", "AA:BB:CC:DD:EE:09",
+    "AA:BB:CC:DD:EF:04", "AA:BB:CC:DD:EF:06",
+    "AA:BB:CC:DD:EF:02", "AA:BB:CC:DD:F0:03",
+    "AA:BB:CC:DD:F0:05", "AA:BB:CC:DD:F0:08"
+  ),
+  servidor = c(
+    "cart-api-07", "cart-api-12", "cart-api-02",
+    "cart-api-09", "pay-api-04", "pay-api-06",
+    "pay-db-02", "catalog-api-03", "catalog-api-05",
+    "catalog-api-08"
+  ),
+  perfil = c(rep("Carrinho", 4),
+             rep("Financeiro", 3),
+             rep("Catálogo", 3))
+)
+
+metricas = merge(metricas, inventario,
+                 by = "ENDERECO_MAC", all.x = TRUE)
+
+processos = merge(processos, inventario,
+                  by = "ENDERECO_MAC", all.x = TRUE)
+
+# Verifica servidores não identificados
+stopifnot(!any(is.na(metricas$servidor)))
+stopifnot(!any(is.na(processos$servidor)))
+
+# Organiza os registros por horário
+metricas = metricas[order(metricas$horario), ]
+processos = processos[order(processos$horario), ]
+
+knitr::kable(inventario)
+```
+
+A função `merge()` relaciona as tabelas pelo endereço MAC, funcionando de maneira semelhante ao JOIN do SQL.
+
+# Dashboard Geral
+
+Vamos analisar a saúde dos servidores, a cobertura do monitoramento e a quantidade de máquinas afetadas.
+
+## Última coleta e classificação
+
+```{r bf-classificacao}
+# Seleciona a última coleta de cada servidor
+ultimas = metricas[!duplicated(metricas$servidor,
+                              fromLast = TRUE), ]
+
+# Mantém todos os servidores cadastrados
+ultimas = merge(inventario,
+                ultimas[, c("ENDERECO_MAC", "horario",
+                            "cpu", "ram", "disco")],
+                by = "ENDERECO_MAC", all.x = TRUE)
+
+# Calcula o tempo desde a última coleta
+ultimas$tempo_sem_dados = as.numeric(
+  difftime(referencia, ultimas$horario, units = "mins")
+)
+
+# Define os limites de CPU
+ultimas$limite_cpu = 70
+ultimas$limite_cpu[ultimas$perfil == "Financeiro"] = 65
+
+# Inicialmente considera todos normais
+ultimas$situacao = "Normal"
+
+# Identifica dados incompletos
+ultimas$situacao[is.na(ultimas$cpu) |
+                 is.na(ultimas$ram) |
+                 is.na(ultimas$disco)] = "Dados incompletos"
+
+# Identifica servidores em atenção
+ultimas$situacao[which(ultimas$cpu >= ultimas$limite_cpu |
+                       ultimas$ram >= 75 |
+                       ultimas$disco >= 70)] = "Atenção"
+
+# Identifica servidores críticos
+ultimas$situacao[which(ultimas$cpu >= 90 |
+                       ultimas$ram >= 90 |
+                       ultimas$disco >= 85)] = "Crítico"
+
+# Identifica servidores sem dados recentes
+ultimas$situacao[is.na(ultimas$tempo_sem_dados) |
+                 ultimas$tempo_sem_dados > 3] = "Sem dados"
+
+knitr::kable(ultimas[, c("servidor", "perfil", "cpu",
+                        "ram", "disco", "situacao")])
+```
+
+A classificação utiliza os limites do cenário mestre. Os filtros são aplicados em ordem de gravidade, deixando a ausência de dados por último.
+
+## Frequência e indicadores gerais
+
+```{r bf-indicadores}
+saude = table(ultimas$situacao)
+
+saude
+prop.table(saude) * 100
+
+total = nrow(ultimas)
+sem_dados = sum(ultimas$situacao == "Sem dados")
+
+cobertura = (total - sem_dados) / total * 100
+
+afetados = sum(ultimas$situacao == "Atenção" |
+               ultimas$situacao == "Crítico")
+
+percentual_afetados = afetados / total * 100
+
+cobertura
+percentual_afetados
+
+barplot(saude, col = "steelblue",
+        main = "Saúde dos servidores",
+        ylab = "Quantidade")
+```
+
+A frequência absoluta representa a quantidade de servidores, enquanto a relativa representa o percentual.
+
+A cobertura esperada é de 90%, com 50% dos servidores cadastrados em atenção ou críticos.
+
+O catalog-api-05 será considerado em atenção devido aos 77% de utilização de disco, apesar de estar descrito como normal no cenário mestre.
+
+# Dashboard de Componentes
+
+Vamos analisar a distribuição, dispersão e evolução dos componentes.
+
+## Estatística descritiva
+
+```{r bf-estatistica}
+componentes = metricas[, c("cpu", "ram", "disco", "swap")]
+
+summary(componentes)
+
+# Desvio padrão e variância de cada componente
+sapply(componentes, sd, na.rm = TRUE)
+sapply(componentes, var, na.rm = TRUE)
+```
+
+A função `summary()` apresenta média, mediana, quartis, mínimo e máximo.
+
+O desvio padrão e a variância representam a dispersão dos valores. A função `sapply()` aplica o mesmo cálculo a todas as colunas selecionadas.
+
+## Consumo médio por servidor
+
+```{r bf-media-servidores}
+resumo_servidores = data.frame(
+  cpu = tapply(metricas$cpu, metricas$servidor, mean, na.rm = TRUE),
+  ram = tapply(metricas$ram, metricas$servidor, mean, na.rm = TRUE),
+  disco = tapply(metricas$disco, metricas$servidor, mean, na.rm = TRUE)
+)
+
+knitr::kable(resumo_servidores, digits = 2)
+```
+
+A função `tapply()` calcula a média separadamente para cada servidor.
+
+O catalog-api-03 possui menos coletas que os demais, portanto sua média deve ser interpretada com cuidado.
+
+## Distribuição e comparação dos componentes
+
+```{r bf-distribuicao, fig.width=11, fig.height=8}
+par(mfrow = c(2, 2), mar = c(9, 4, 3, 1))
+
+hist(metricas$cpu, col = "steelblue",
+     main = "Distribuição da CPU", xlab = "CPU (%)")
+
+hist(metricas$ram, col = "orange",
+     main = "Distribuição da RAM", xlab = "RAM (%)")
+
+boxplot(cpu ~ servidor, data = metricas,
+        col = "lightblue", las = 2,
+        main = "CPU por servidor", ylab = "CPU (%)")
+
+boxplot(ram ~ servidor, data = metricas,
+        col = "lightgreen", las = 2,
+        main = "RAM por servidor", ylab = "RAM (%)")
+
+par(mfrow = c(1, 1), mar = c(5, 4, 4, 2))
+```
+
+Os histogramas mostram a concentração das observações. Os boxplots permitem comparar medianas, quartis, dispersão e possíveis outliers.
+
+## Componentes críticos e em atenção
+
+```{r bf-criticidade-componentes}
+ativos = ultimas[ultimas$situacao != "Sem dados", ]
+
+componentes_criticos = c(
+  CPU = sum(ativos$cpu >= 90, na.rm = TRUE),
+  RAM = sum(ativos$ram >= 90, na.rm = TRUE),
+  Disco = sum(ativos$disco >= 85, na.rm = TRUE)
+)
+
+componentes_atencao = c(
+  CPU = sum(ativos$cpu >= ativos$limite_cpu &
+            ativos$cpu < 90, na.rm = TRUE),
+  RAM = sum(ativos$ram >= 75 & ativos$ram < 90, na.rm = TRUE),
+  Disco = sum(ativos$disco >= 70 & ativos$disco < 85, na.rm = TRUE)
+)
+
+componentes_criticos
+componentes_atencao
+
+barplot(rbind(componentes_criticos, componentes_atencao),
+        beside = TRUE, col = c("red", "orange"),
+        main = "Saúde dos componentes",
+        legend.text = c("Crítico", "Atenção"))
+```
+
+A análise permite identificar os componentes que mais necessitam de manutenção corretiva e preventiva.
+
+Um mesmo servidor pode apresentar problemas em mais de um componente.
+
+## Evolução temporal e outliers
+
+```{r bf-evolucao}
+financeiro = metricas[metricas$servidor == "pay-api-04", ]
+
+plot(financeiro$horario, financeiro$cpu,
+     type = "l", col = "red", ylim = c(0, 100),
+     main = "CPU e RAM - pay-api-04",
+     xlab = "Horário", ylab = "Utilização (%)")
+
+lines(financeiro$horario, financeiro$ram, col = "blue")
+
+legend("topleft", legend = c("CPU", "RAM"),
+       col = c("red", "blue"), lty = 1)
+
+# Identifica valores extremos
+boxplot.stats(financeiro$cpu)$out
+boxplot.stats(financeiro$ram)$out
+```
+
+O gráfico permite acompanhar o crescimento do consumo dos componentes. Um outlier não significa necessariamente uma situação crítica.
+
+## Correlação e regressão linear
+
+```{r bf-correlacao}
+cor(financeiro$cpu, financeiro$ram, use = "complete.obs")
+
+plot(financeiro$cpu, financeiro$ram,
+     pch = 19, col = "steelblue",
+     main = "CPU x RAM",
+     xlab = "CPU (%)", ylab = "RAM (%)")
+
+modelo_bf = lm(ram ~ cpu, data = financeiro)
+
+abline(modelo_bf, col = "red")
+```
+
+A correlação identifica a associação linear entre CPU e RAM. A regressão representa a tendência dessa relação.
+
+Uma correlação não comprova causalidade.
+
+# Dashboard de Perfis
+
+Vamos comparar a saúde e o consumo dos servidores dos perfis Carrinho, Financeiro e Catálogo.
+
+## Distribuição da saúde e criticidade
+
+```{r bf-perfis}
+total_perfil = table(ultimas$perfil)
+
+saude_perfil = table(ultimas$situacao, ultimas$perfil)
+
+total_perfil
+
+knitr::kable(saude_perfil)
+
+knitr::kable(prop.table(saude_perfil, margin = 2) * 100,
+             digits = 2)
+
+# Calcula o percentual de servidores críticos
+criticos_perfil = tapply(ultimas$situacao == "Crítico",
+                         ultimas$perfil, sum)
+
+percentual_critico = criticos_perfil / total_perfil * 100
+
+percentual_critico
+
+# Diferença entre o maior e o menor percentual
+discrepancia = max(percentual_critico) - min(percentual_critico)
+
+discrepancia
+
+barplot(percentual_critico, col = "orange",
+        main = "Criticidade por perfil",
+        ylab = "Percentual (%)")
+```
+
+O Financeiro apresenta aproximadamente 33,33% de servidores críticos e o Carrinho apresenta 25%.
+
+A discrepância esperada é de 33,33 pontos percentuais. O Catálogo não apresenta servidores críticos identificados, mas possui uma máquina sem dados recentes.
+
+## Consumo médio por perfil
+
+```{r bf-media-perfil}
+resumo_perfil = data.frame(
+  cpu = tapply(ativos$cpu, ativos$perfil, mean, na.rm = TRUE),
+  ram = tapply(ativos$ram, ativos$perfil, mean, na.rm = TRUE),
+  disco = tapply(ativos$disco, ativos$perfil, mean, na.rm = TRUE)
+)
+
+knitr::kable(resumo_perfil, digits = 2)
+```
+
+Uma média baixa não significa que todos os servidores do perfil estejam saudáveis.
+
+O website também apresenta o impacto financeiro estimado, calculado pelo tempo crítico em horas multiplicado pelo custo por hora do perfil. Como os custos não estão disponíveis, não será apresentado um valor financeiro definitivo.
+
+# Dashboard de Alertas
+
+Vamos analisar a frequência, gravidade e duração dos alertas documentados no cenário mestre.
+
+```{r bf-alertas}
+alertas = data.frame(
+  servidor = c("pay-api-04", "cart-api-07",
+               "pay-db-02", "cart-api-12"),
+  perfil = c("Financeiro", "Carrinho",
+             "Financeiro", "Carrinho"),
+  gravidade = c("Crítico", "Crítico", "Atenção", "Atenção"),
+  duracao = c(45, 25, 105, 40)
+)
+
+knitr::kable(alertas)
+
+# Frequência absoluta e relativa
+table(alertas$gravidade)
+prop.table(table(alertas$gravidade)) * 100
+
+table(alertas$perfil, alertas$gravidade)
+
+# Estatística da duração
+summary(alertas$duracao)
+sd(alertas$duracao)
+
+barplot(alertas$duracao,
+        names.arg = alertas$servidor,
+        col = c("red", "red", "orange", "orange"),
+        main = "Duração dos alertas",
+        ylab = "Minutos")
+```
+
+O pay-db-02 apresenta o alerta mais prolongado, com 105 minutos. O pay-api-04 apresenta o maior tempo em situação crítica entre os registros documentados.
+
+Essas durações não representam tempos de reparo, pois os alertas ainda estavam ativos.
+
+O catalog-api-05 não foi incluído porque seu horário de início de alerta não foi documentado.
+
+# Dashboard de Processos
+
+Vamos analisar o consumo e a variação dos processos Java e Worker.
+
+## Estatística do consumo
+
+```{r bf-processos}
+resumo_processos = data.frame(
+  cpu_media = tapply(processos$CPU_PERCENT, processos$NOME,
+                     mean, na.rm = TRUE),
+  cpu_maxima = tapply(processos$CPU_PERCENT, processos$NOME,
+                      max, na.rm = TRUE),
+  ram_media = tapply(processos$MEMORIA_PERCENT, processos$NOME,
+                     mean, na.rm = TRUE),
+  ram_maxima = tapply(processos$MEMORIA_PERCENT, processos$NOME,
+                      max, na.rm = TRUE),
+  desvio_cpu = tapply(processos$CPU_PERCENT, processos$NOME,
+                      sd, na.rm = TRUE)
+)
+
+knitr::kable(resumo_processos, digits = 2)
+```
+
+A média representa o consumo médio, o máximo identifica os picos e o desvio padrão representa a variação de consumo dos processos.
+
+## Evolução e crescimento
+
+```{r bf-evolucao-processos}
+java = processos[processos$PID == 4012, ]
+worker = processos[processos$PID == 6220, ]
+
+plot(java$horario, java$CPU_PERCENT,
+     type = "l", col = "red", ylim = c(0, 100),
+     main = "CPU dos processos",
+     xlab = "Horário", ylab = "CPU (%)")
+
+lines(worker$horario, worker$CPU_PERCENT, col = "blue")
+
+legend("topleft", legend = c("Java", "Worker"),
+       col = c("red", "blue"), lty = 1)
+
+# Crescimento percentual do Java
+inicial = head(java$CPU_PERCENT, 1)
+final = tail(java$CPU_PERCENT, 1)
+
+(final - inicial) / inicial * 100
+
+# Crescimento percentual do Worker
+inicial = head(worker$CPU_PERCENT, 1)
+final = tail(worker$CPU_PERCENT, 1)
+
+(final - inicial) / inicial * 100
+```
+
+O gráfico permite acompanhar o consumo dos processos. O crescimento percentual compara a primeira e a última coleta.
+
+## Amplitude e consumo elevado
+
+```{r bf-variacao-processos}
+# Amplitude do consumo
+max(java$CPU_PERCENT, na.rm = TRUE) -
+  min(java$CPU_PERCENT, na.rm = TRUE)
+
+max(worker$CPU_PERCENT, na.rm = TRUE) -
+  min(worker$CPU_PERCENT, na.rm = TRUE)
+
+# Quantidade de coletas com CPU elevada
+coletas_elevadas = c(
+  Java = sum(java$CPU_PERCENT >= 80, na.rm = TRUE),
+  Worker = sum(worker$CPU_PERCENT >= 80, na.rm = TRUE)
+)
+
+coletas_elevadas
+
+barplot(coletas_elevadas, col = "orange",
+        main = "Coletas com CPU elevada",
+        ylab = "Quantidade")
+```
+
+A amplitude representa a diferença entre o maior e o menor consumo.
+
+Utilizamos 80% como limite de referência para os processos. As ocorrências representam coletas com consumo elevado, não necessariamente incidentes distintos.
+
+# Dashboard Docker
+
+Vamos analisar o estado, consumo e reinicializações dos containers documentados no cenário mestre.
+
+```{r bf-docker}
+containers = data.frame(
+  nome = c("pay-api-java", "pay-gateway-node",
+           "pay-retry-worker", "cart-api-java",
+           "cart-worker-node", "redis-cache", "coupon-sync"),
+  servidor = c(rep("pay-api-04", 3), rep("cart-api-07", 4)),
+  estado = c(rep("Executando", 6), "Falha"),
+  cpu = c(380, 90, 50, 590, 100, 20, NA),
+  ram = c(24.5, 3.1, 2.7, 6.9, 1.7, 0.8, NA),
+  reinicializacoes = c(0, 0, 0, 0, 0, 0, 2)
+)
+
+knitr::kable(containers)
+
+# Frequência dos estados
+table(containers$estado)
+prop.table(table(containers$estado)) * 100
+
+# Estatística do consumo
+summary(containers[, c("cpu", "ram")])
+
+# Reinicializações
+sum(containers$reinicializacoes)
+containers[containers$reinicializacoes > 0, ]
+```
+
+Dos sete containers documentados, seis estão executando e um apresenta falha, representando aproximadamente 14,29%.
+
+O coupon-sync apresentou duas reinicializações antes de encerrar sua execução.
+
+## Comparação do consumo
+
+```{r bf-consumo-docker, fig.width=12, fig.height=6}
+executando = containers[containers$estado == "Executando", ]
+
+par(mfrow = c(1, 2), mar = c(10, 4, 4, 2))
+
+barplot(executando$cpu, names.arg = executando$nome,
+        col = "steelblue", las = 2,
+        main = "CPU dos containers", ylab = "CPU Docker (%)")
+
+barplot(executando$ram, names.arg = executando$nome,
+        col = "orange", las = 2,
+        main = "Memória dos containers", ylab = "Memória (GiB)")
+
+par(mfrow = c(1, 1), mar = c(5, 4, 4, 2))
+
+# Consumo total por servidor
+tapply(executando$cpu, executando$servidor, sum)
+tapply(executando$ram, executando$servidor, sum)
+```
+
+O cart-api-java apresenta o maior consumo de CPU, enquanto o pay-api-java apresenta o maior consumo de memória.
+
+A CPU do Docker pode ultrapassar 100% por considerar múltiplas CPUs lógicas.
+
+Existe uma divergência entre a soma da memória dos containers do pay-api-04 e o consumo registrado para o servidor, sendo necessária uma investigação.
+
+# Integração com a primeira parte
+
+Vamos reutilizar os resultados dos testes experimentais para comparar com os servidores da Black Friday.
+
+```{r bf-integracao, fig.width=12, fig.height=6}
+resumo_experimentos = data.frame(
+  cpu = tapply(comparacao$cpu, comparacao$cenario, mean, na.rm = TRUE),
+  ram = tapply(comparacao$ram, comparacao$cenario, mean, na.rm = TRUE)
+)
+
+knitr::kable(resumo_experimentos, digits = 2)
+knitr::kable(resumo_servidores[, c("cpu", "ram")], digits = 2)
+
+par(mfrow = c(1, 2), mar = c(10, 4, 4, 2))
+
+boxplot(cpu ~ cenario, data = comparacao,
+        col = "lightblue", las = 2, ylim = c(0, 100),
+        main = "Testes experimentais", ylab = "CPU (%)")
+
+boxplot(cpu ~ servidor, data = metricas,
+        col = "lightgreen", las = 2, ylim = c(0, 100),
+        main = "Black Friday", ylab = "CPU (%)")
+
+par(mfrow = c(1, 1), mar = c(5, 4, 4, 2))
+```
+
+A variável `comparacao` foi criada na primeira parte do notebook.
+
+A comparação permite identificar padrões semelhantes de utilização e saturação dos componentes, considerando que as bases representam ambientes diferentes.
+
+# Análise de manutenção das máquinas
+
+```{r bf-manutencao}
+manutencao = ultimas[ultimas$situacao != "Normal", ]
+
+knitr::kable(manutencao[, c("servidor", "perfil",
+                            "cpu", "ram", "disco", "situacao")])
+```
+
+## Recomendações
+
+| Servidor | Problema | Recomendação |
+|---|---|---|
+| pay-api-04 | CPU e RAM críticas | Investigar Java e Worker |
+| cart-api-07 | CPU crítica e falha de container | Investigar carga e logs |
+| catalog-api-03 | Ausência de dados | Verificar agente coletor |
+| pay-db-02 | RAM em atenção | Investigar consumo de memória |
+| cart-api-12 | CPU em atenção | Acompanhar utilização |
+| catalog-api-05 | Disco em atenção | Planejar armazenamento |
+
+A manutenção corretiva deve priorizar os problemas críticos, enquanto a preventiva deve acompanhar os componentes em atenção.
+
+# Limitações da análise
+
+Os dados da Black Friday representam um cenário simulado.
+
+As métricas e os processos foram obtidos da camada Trusted. Os alertas e containers foram obtidos do cenário mestre.
+
+Os limites utilizados seguem o cenário mestre, enquanto o website possui limites configuráveis no banco de dados.
+
+Não possuímos um histórico completo de falhas, reparos ou custos financeiros para calcular disponibilidade, tempo médio de reparo ou prejuízo financeiro.
+
+# Conclusão geral
+
+Na primeira parte, analisamos o comportamento dos componentes durante testes controlados. Na segunda parte, aplicamos as técnicas estatísticas ao cenário simulado da Black Friday.
+
+A CPU apresentou a maior quantidade de servidores com componentes críticos. O Financeiro apresentou a maior proporção de servidores críticos identificados.
+
+O Carrinho apresentou problemas relacionados à CPU e aos containers, enquanto o Catálogo apresentou ausência de dados e necessidade de acompanhamento do armazenamento.
+
+Dessa forma, a análise exploratória contribui para a identificação de problemas, o planejamento de capacidade e a manutenção preventiva e corretiva das máquinas.
+
+# Referências
+
+CORETRACE. Cenário mestre da Black Friday. Documento interno do projeto, 2026.
+
+CORETRACE. Código-fonte das dashboards de monitoramento, 2026.
+
+NIST. Exploratory Data Analysis.
+<https://itl.nist.gov/div898/handbook/eda/eda.htm>.
